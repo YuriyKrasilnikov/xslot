@@ -21,7 +21,8 @@
 //! ## Two modes
 //!
 //! - **`safe`** — `Mutex<Option<T>>`, fully safe Rust, ~15-25ns
-//! - **`fast`** — `AtomicBool` + `UnsafeCell`, ~2-5ns
+//! - **`fast`** — lock-free triple buffer, ~1-23ns
+//! - **`rcu`** — lock-free broadcast (SPMC) via hazard pointers, ~10-60ns
 //!
 //! ## Usage
 //!
@@ -53,5 +54,8 @@
 //! | `star` | 1:N broadcast | Center writes, all read |
 //! | `ring` | N chain | Each reads from the previous |
 
+mod primitive;
+
 pub mod fast;
+pub mod rcu;
 pub mod safe;

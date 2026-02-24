@@ -13,8 +13,12 @@ description = "Cross-slot — bidirectional inter-thread communication primitive
 categories = ["concurrency", "data-structures"]
 keywords = ["concurrency", "thread", "communication", "slot", "bidirectional"]
 
+[target.'cfg(loom)'.dependencies]
+loom = "0.7"
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
 
 [lints.clippy]
 all = "deny"

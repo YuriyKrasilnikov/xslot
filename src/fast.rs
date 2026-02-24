@@ -21,9 +21,10 @@
 //! at compile time: [`Endpoint`] is `Send` but not `Sync`.
 
 use std::cell::Cell;
-use std::cell::UnsafeCell;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+
+use crate::primitive::cell::UnsafeCell;
+use crate::primitive::sync::Arc;
+use crate::primitive::sync::atomic::{AtomicU8, Ordering};
 
 // ─── Slot (triple-buffered) ─────────────────────────────
 
@@ -48,6 +49,7 @@ unsafe impl<T: Send> Sync for Slot<T> {}
 unsafe impl<T: Send> Send for Slot<T> {}
 
 impl<T> Slot<T> {
+    #[cfg(not(loom))]
     const fn new() -> Self {
         Self {
             bufs: [
@@ -59,6 +61,18 @@ impl<T> Slot<T> {
         }
     }
 
+    #[cfg(loom)]
+    fn new() -> Self {
+        Self {
+            bufs: [
+                UnsafeCell::new(None),
+                UnsafeCell::new(None),
+                UnsafeCell::new(None),
+            ],
+            shared: AtomicU8::new(1),
+        }
+    }
+
     /// Writer publishes a value.
     ///
     /// Writes to the private buffer, then swaps it into the shared
@@ -66,7 +80,7 @@ impl<T> Slot<T> {
     fn put(&self, value: T, local: &Cell<u8>) {
         let idx = local.get() as usize;
         // SAFETY: sole writer — only the tx owner touches this buffer
-        unsafe { *self.bufs[idx].get() = Some(value) };
+        self.bufs[idx].with_mut(|ptr| unsafe { *ptr = Some(value) });
         // AcqRel: Release our data so the reader sees it,
         // Acquire the buffer the reader returned so we can reuse it.
         let old = self.shared.swap(local.get() | DIRTY, Ordering::AcqRel);
@@ -89,14 +103,14 @@ impl<T> Slot<T> {
         }
         let idx = local.get() as usize;
         // SAFETY: sole reader — only the rx owner touches this buffer
-        unsafe { (*self.bufs[idx].get()).clone() }
+        self.bufs[idx].with(|ptr| unsafe { (*ptr).clone() })
     }
 
     /// Writer clears own slot.
     fn clear(&self, local: &Cell<u8>) {
         let idx = local.get() as usize;
         // SAFETY: sole writer
-        unsafe { *self.bufs[idx].get() = None };
+        self.bufs[idx].with_mut(|ptr| unsafe { *ptr = None });
         // AcqRel: same reasoning as put().
         let old = self.shared.swap(local.get() | DIRTY, Ordering::AcqRel);
         local.set(old & !DIRTY);
@@ -113,7 +127,7 @@ impl<T> Slot<T> {
         }
         let idx = local.get() as usize;
         // SAFETY: sole reader
-        unsafe { (*self.bufs[idx].get()).is_some() }
+        self.bufs[idx].with(|ptr| unsafe { (*ptr).is_some() })
     }
 }
 
@@ -196,7 +210,7 @@ pub fn link<A, B>() -> (Endpoint<A, B>, Endpoint<B, A>) {
     (ep1, ep2)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use std::thread;
@@ -299,10 +313,10 @@ mod tests {
         });
 
         loop {
-            if let Some(val) = a.recv() {
-                if val == u64::MAX {
-                    break;
-                }
+            if let Some(val) = a.recv()
+                && val == u64::MAX
+            {
+                break;
             }
             thread::yield_now();
         }
