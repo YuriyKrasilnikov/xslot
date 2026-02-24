@@ -1,0 +1,5 @@
+xslot
+Copyright 2026 Yuriy Krasilnikov
+
+A bidirectional inter-thread communication primitive for Rust.
+Cross-slot: each side owns a slot, writes to it, reads the other's.
