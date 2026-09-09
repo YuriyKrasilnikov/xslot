@@ -471,6 +471,119 @@ pub fn broadcast<T: Send + Sync>(reader_count: usize) -> (Writer<T>, Vec<Reader<
     (writer, readers)
 }
 
+// ─── mesh: fixed peer-addressed broadcasts ─────────────
+
+/// One participant in a fixed RCU mesh.
+///
+/// Each participant owns one [`Writer`] and one [`Reader`] for every other
+/// participant's broadcast. Its [`Self::id`] is assigned during construction
+/// and does not depend on this value's position in the returned `Vec`.
+///
+/// Like its contained handles, this type is `Send` but not `Sync` when
+/// `T: Send + Sync`: a participant may move to another thread, but it may not
+/// be shared for concurrent use.
+///
+/// ```compile_fail
+/// fn require_sync<T: Sync>(_: &T) {}
+///
+/// let endpoints = xslot::rcu::mesh::<u64>(1);
+/// require_sync(&endpoints[0]);
+/// ```
+pub struct MeshEndpoint<T> {
+    id: usize,
+    participant_count: usize,
+    writer: Writer<T>,
+    readers: Vec<(usize, Reader<T>)>,
+}
+
+impl<T: Send + Sync> MeshEndpoint<T> {
+    /// Return this participant's stable construction identity.
+    #[must_use]
+    pub const fn id(&self) -> usize {
+        self.id
+    }
+
+    /// Return the fixed number of mesh participants.
+    #[must_use]
+    pub const fn participant_count(&self) -> usize {
+        self.participant_count
+    }
+
+    /// Borrow this participant's publication handle.
+    #[must_use]
+    pub const fn writer(&self) -> &Writer<T> {
+        &self.writer
+    }
+
+    /// Borrow this participant's reader for `peer`.
+    ///
+    /// `None` means that `peer` is this participant or is outside the fixed
+    /// mesh. A returned reader's [`Reader::recv`] result independently
+    /// distinguishes an empty peer slot from a published `Some(None)` value.
+    #[must_use]
+    pub fn reader(&self, peer: usize) -> Option<&Reader<T>> {
+        self.readers
+            .iter()
+            .find_map(|(id, reader)| (*id == peer).then_some(reader))
+    }
+}
+
+/// Create a fixed, peer-addressed mesh of independent RCU broadcasts.
+///
+/// Each participant receives one writer and one reader for each other
+/// participant. There are `N * (N - 1)` readers in total and no self-reader.
+/// The outer `Vec` may be reordered without changing [`MeshEndpoint::id`] or
+/// the peer identities accepted by [`MeshEndpoint::reader`].
+///
+/// `N == 0` returns no endpoints. `N == 1` returns one endpoint with a writer
+/// and no readers. Construction publishes no payloads. Membership is fixed for
+/// the lifetime of the returned handles; this API provides neither disconnect
+/// nor a global snapshot.
+///
+/// # Panics
+///
+/// May panic if an allocation capacity overflows or an internal
+/// reader-assignment invariant is violated.
+#[must_use]
+pub fn mesh<T: Send + Sync>(participant_count: usize) -> Vec<MeshEndpoint<T>> {
+    let mut writers = Vec::with_capacity(participant_count);
+    let mut readers_by_source = Vec::with_capacity(participant_count);
+
+    for _source_id in 0..participant_count {
+        let (writer, readers) = broadcast(participant_count.saturating_sub(1));
+        writers.push(Some(writer));
+        readers_by_source.push(readers.into_iter().map(Some).collect::<Vec<_>>());
+    }
+
+    (0..participant_count)
+        .map(|receiver_id| {
+            let readers = (0..participant_count)
+                .filter(|&source_id| source_id != receiver_id)
+                .map(|source_id| {
+                    let reader_index = if receiver_id < source_id {
+                        receiver_id
+                    } else {
+                        receiver_id - 1
+                    };
+                    let reader = readers_by_source[source_id][reader_index]
+                        .take()
+                        .expect("each mesh reader is assigned to one participant");
+                    (source_id, reader)
+                })
+                .collect();
+
+            MeshEndpoint {
+                id: receiver_id,
+                participant_count,
+                writer: writers[receiver_id]
+                    .take()
+                    .expect("each mesh writer is assigned to its participant"),
+                readers,
+            }
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -159,13 +159,14 @@ let ready: bool = a.has_data();
 
 Current exports provide `safe::link` and `fast::link` for bidirectional 1:1
 links, their indexed `hub` compositions, and `rcu::broadcast` for one writer
-and multiple readers. Mesh, ring, and funnel APIs remain future concepts.
+and multiple readers. `rcu::mesh` composes those broadcasts; ring and funnel
+APIs remain future concepts.
 
 | Mode | Function | Topology | Status |
 |------|----------|----------|--------|
 | **hub** | `safe::hub`, `fast::hub` | `N` independent bidirectional links | current |
 | **broadcast** | `rcu::broadcast` | one writer, many readers | current |
-| **mesh** | `mesh()` | N:M | future |
+| **mesh** | `rcu::mesh` | N peer-addressed publishers | current |
 | **ring** | `ring()` | chain | future |
 
 ### hub — indexed links (current)
@@ -187,18 +188,21 @@ assert!(center.peer(2).is_none());
 opposite slot is empty returns `None` from `recv`. Membership is fixed for the
 returned handles.
 
-### mesh — choreography (N:M)
+### mesh — peer-addressed broadcasts (current)
 
-```rust,ignore
-// Future API
-let endpoints = xslot::safe::mesh::<Message>(8);
+`rcu::mesh` returns endpoints with stable construction IDs. Each endpoint owns
+its writer and reader handles; `reader(peer)` returns a reference to a retained
+reader, or `None` for itself or an invalid peer. `mesh(N)` has `N` broadcasts
+and `N * (N - 1)` readers; it does not provide reliable delivery, disconnect,
+dynamic membership, or an all-peer atomic snapshot.
 
-// each writes to its own slot
-endpoints[0].send(Message::Hello);
+```rust
+use xslot::rcu;
 
-// each reads from any other
-endpoints[1].recv_from(0); // reads slot 0
-endpoints[2].recv_from(0); // also reads slot 0
+let endpoints = rcu::mesh::<Option<u64>>(2);
+endpoints[0].writer().send(Some(9));
+assert_eq!(endpoints[1].reader(0).unwrap().recv(), Some(Some(9)));
+assert!(endpoints[1].reader(1).is_none());
 ```
 
 ## When to use

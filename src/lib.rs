@@ -49,7 +49,7 @@
 //! |---|---|---|
 //! | `safe` | bidirectional 1:1 links and indexed hubs | `Send + Sync` with `Send` payloads; otherwise local |
 //! | `fast` | bidirectional 1:1 links and indexed hubs | `Send` but not `Sync` with `Send` payloads; otherwise local |
-//! | `rcu` | one writer, many readers | `T: Send + Sync`; writer and readers are `Send` but not `Sync` |
+//! | `rcu` | broadcast and peer-addressed mesh | `T: Send + Sync`; handles are `Send` but not `Sync` |
 //!
 //! ## Usage
 //!
@@ -96,7 +96,23 @@
 //! ```
 //!
 //! `rcu::broadcast` remains the current one-writer star-shaped mechanism.
-//! Mesh, ring, and funnel APIs are future concepts.
+//!
+//! ## Mesh
+//!
+//! [`rcu::mesh`] returns endpoints with stable construction IDs. Each endpoint
+//! owns its writer and reader handles; [`rcu::MeshEndpoint::reader`] borrows a
+//! retained reader for another ID and returns `None` for self or an invalid ID.
+//!
+//! ```rust
+//! use xslot::rcu;
+//!
+//! let endpoints = rcu::mesh::<u64>(2);
+//! endpoints[0].writer().send(7);
+//! assert_eq!(endpoints[1].reader(0).unwrap().recv(), Some(7));
+//! assert!(endpoints[1].reader(1).is_none());
+//! ```
+//!
+//! Ring and funnel APIs are future concepts.
 
 pub mod fast;
 pub mod rcu;
