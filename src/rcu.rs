@@ -268,7 +268,7 @@ pub fn broadcast<T: Send + Sync>(reader_count: usize) -> (Writer<T>, Vec<Reader<
     (writer, readers)
 }
 
-#[cfg(all(test, not(loom)))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::thread;
