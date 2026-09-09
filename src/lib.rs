@@ -54,7 +54,6 @@
 //! | `star` | 1:N broadcast | Center writes, all read |
 //! | `ring` | N chain | Each reads from the previous |
 
-mod primitive;
 
 pub mod fast;
 pub mod rcu;
