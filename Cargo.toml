@@ -9,9 +9,15 @@ repository = "https://github.com/YuriyKrasilnikov/xslot"
 homepage = "https://github.com/YuriyKrasilnikov/xslot"
 documentation = "https://docs.rs/xslot"
 readme = "README.md"
-description = "Cross-slot — bidirectional inter-thread communication primitive. Not a channel. Each side owns a slot, writes to it, reads the other's. Safe (Mutex) and fast (atomic) modes."
+description = "Cross-slot — latest-value link and broadcast primitives with safe, fast, and RCU backends."
 categories = ["concurrency", "data-structures"]
 keywords = ["concurrency", "thread", "communication", "slot", "bidirectional"]
+include = [
+    "/src/lib.rs", "/src/safe.rs", "/src/fast.rs", "/src/rcu.rs", "/tests", "/examples", "/benches",
+    "/README.md", "/LICENSE", "/NOTICE",
+]
+
+[dependencies]
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

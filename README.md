@@ -1,12 +1,48 @@
 # xslot — Cross-Slot
 
-A bidirectional inter-thread communication primitive for Rust.
+A family of inter-thread latest-value primitives for Rust.
 
 **Not a channel. Not message passing. A new model.**
 
-Each side owns its slot, writes only to it, and reads the other side's slot without mutating foreign data.
+`safe::link` and `fast::link` are bidirectional two-slot links: each endpoint
+owns one slot, writes only to it, and reads the other slot by cloning its last
+published object. `rcu::broadcast` is a one-writer, many-reader broadcast
+slot. Reads do not consume or replace the current object; effects, sharing, and
+cost of `T::clone()` are defined by `T`.
+Protocol progress properties do not bound arbitrary `Clone` or `Drop`
+callbacks, which may run user code. In `fast`, the atomic ownership exchange is
+separate from that callback work.
 
-## Principle
+| Backend | Topology | Handle mobility | Read model |
+|---|---|---|---|
+| `safe` | bidirectional 1:1 | With `Send` payloads, endpoints are `Send + Sync`; non-`Send` payloads remain usable locally | clones under a mutex |
+| `fast` | bidirectional 1:1 | With `Send` payloads, endpoints are `Send` but not `Sync`; non-`Send` payloads remain usable locally | triple-buffered latest value |
+| `rcu` | one writer, many readers | `broadcast` requires `T: Send + Sync`; its writer and readers are `Send` but not `Sync` | atomic publication with per-reader hazards |
+
+In `safe`, `send` and `clear` publish their completed slot state before
+dropping a displaced value, so a destructor may publish a newer value before
+the outer call returns. `recv` calls `Clone` while holding the source slot
+mutex. Recursive same-slot callbacks can block or panic according to `Mutex`
+semantics, and callbacks holding different slot locks can form a cross-thread
+wait cycle. A panic from `Clone` may poison its source slot mutex according to
+`std::sync::Mutex`'s advisory behavior. Whenever a lock reports poison,
+xslot panics rather than recovering the guard. A displaced destructor runs
+after the writer releases its mutex; its panic propagates after publication
+but does not by itself poison that slot.
+
+In `fast`, nested `recv` or `has_data` on the same endpoint panics before
+changing reader ownership. A direct `Clone` panic propagates after the read
+guard restores that local state. `send` and `clear` publish before dropping a
+displaced value, so that destructor may reenter or panic after publication.
+
+In `rcu`, an outer `recv` clears its hazard and active state on every exit,
+including a direct `Clone` panic. A nested read returns `None` for an empty
+current state, may clone only the outer protected address, and panics rather
+than replacing that protection for a different non-null current address; it
+preserves the outer hazard. Writer `send` and `clear` commit before retired
+value cleanup, whose callbacks may reenter or panic.
+
+## Principle for link backends
 
 ```text
   Thread A                        Thread B
@@ -21,22 +57,22 @@ Each side owns its slot, writes only to it, and reads the other side's slot with
 
 - Thread A **writes** to SlotA, **reads** SlotB
 - Thread B **writes** to SlotB, **reads** SlotA
-- **Nobody mutates the other side's data**
+- Link reads do not consume or replace the other side's stored object
 
 ## How it differs from channels
 
 | | Channels (mpsc, bichannel) | xslot |
 |---|---|---|
 | Data | moved through a queue (FIFO) | slot — last value wins |
-| Read | consumes (take) | clone, does not mutate the other side |
+| Read | consumes (take) | clone; xslot does not consume or replace the stored object |
 | Semantics | message passing | shared state with ownership |
 | Multiple reads | no, one read per message | yes, clone as many times as needed |
 
-## Two modes
+## Backends
 
-### safe — Mutex (~18-24ns)
+### safe — Mutex
 
-Fully safe Rust. No unsafe. The compiler checks everything.
+Contains no unsafe code.
 
 ```rust
 use xslot::safe;
@@ -56,9 +92,28 @@ if let Some(val) = a.recv() {
 }
 ```
 
-### fast — Triple-buffered lock-free (~1-11ns)
+### rcu — Broadcast
 
-Lock-free triple buffer with atomic swaps. Sound under Miri.
+`rcu::broadcast` has one writer and multiple readers. It uses atomic pointer
+publication and per-reader hazards; allocation, retrying, collection scans, and
+user callbacks are outside any whole-method time or progress promise.
+
+```rust
+use xslot::rcu;
+
+let (writer, readers) = rcu::broadcast::<u64>(2);
+writer.send(42);
+
+assert_eq!(readers[0].recv(), Some(42));
+assert_eq!(readers[1].recv(), Some(42));
+```
+
+### fast — Triple-buffered lock-free
+
+Lock-free triple buffer with atomic swaps. With `Send` payloads, each endpoint
+is `Send` but not `Sync`; non-`Send` payloads remain usable locally. Nested
+`recv` or `has_data` on the same endpoint panics before changing reader
+ownership.
 
 ```rust
 use xslot::fast;
@@ -78,22 +133,6 @@ if let Some(val) = a.recv() {
 }
 ```
 
-## Performance
-
-Benchmarked on x86-64, single-threaded, `u64` payload:
-
-| Operation | safe (Mutex) | fast (triple-buffer) | speedup |
-|----------|-------------|----------------------|---------|
-| `send()` | ~24ns | ~11ns | 2.2x |
-| `recv()` (repeat read) | ~18ns | ~1ns | 19x |
-| `recv()` (new data) | ~18ns | ~23ns | — |
-| **send+recv cycle** | **~44ns** | **~23ns** | **1.9x** |
-
-Fast mode wins on writes (2x) and repeat reads (19x).
-Same-thread send+recv is ~23ns for both modes because the
-triple-buffer swap dominates; the real advantage shows when
-the reader polls without new data.
-
 ## API
 
 ```rust
@@ -101,6 +140,7 @@ the reader polls without new data.
 let (a, b) = xslot::safe::link::<TSend, TRecv>();
 // or
 let (a, b) = xslot::fast::link::<TSend, TRecv>();
+// `xslot::rcu::broadcast::<T>(readers)` is the broadcast API.
 
 // Write to own slot
 a.send(value);
@@ -115,15 +155,16 @@ a.clear();
 let ready: bool = a.has_data();
 ```
 
-## Roadmap — topologies
+## Current and planned topologies
 
-Current version: **1:1** (link).
+Current exports provide `safe::link` and `fast::link` for bidirectional 1:1
+links, plus `rcu::broadcast` for one writer and multiple readers. The named
+APIs below are future concepts; none is implemented by this section.
 
-Planned modes:
+Planned named APIs:
 
 | Mode | Function | Topology | Description |
 |------|----------|----------|-------------|
-| **link** | `link()` | 1:1 | Two endpoints, cross-connected |
 | **hub** | `hub()` | 1:N | Center + N clients (orchestration) |
 | **star** | `star()` | 1:N broadcast | Center writes, all read |
 | **mesh** | `mesh()` | N:M | Everyone sees everyone (choreography) |
@@ -166,7 +207,7 @@ endpoints[2].recv_from(0); // also reads slot 0
 - Bidirectional communication between threads
 - Latest value matters more than history (game state, status, config)
 - Need to read multiple times without consuming
-- Speed is critical (<10ns)
+- Need a latest-value primitive with backend-specific tradeoffs
 - Arenas, ECS, real-time systems
 
 **xslot is NOT a good fit:**
