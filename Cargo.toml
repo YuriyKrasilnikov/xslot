@@ -13,7 +13,7 @@ description = "Cross-slot — latest-value link and broadcast primitives with sa
 categories = ["concurrency", "data-structures"]
 keywords = ["concurrency", "thread", "communication", "slot", "bidirectional"]
 include = [
-    "/src/lib.rs", "/src/safe.rs", "/src/fast.rs", "/src/rcu.rs", "/tests", "/examples", "/benches",
+    "/src/lib.rs", "/src/safe.rs", "/src/fast.rs", "/src/rcu.rs", "/src/safe/hub.rs", "/src/fast/hub.rs", "/tests", "/examples", "/benches",
     "/README.md", "/LICENSE", "/NOTICE",
 ]
 

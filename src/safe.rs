@@ -15,6 +15,9 @@
 
 use std::sync::{Arc, Mutex};
 
+mod hub;
+pub use hub::Hub;
+
 // ─── Slot ───────────────────────────────────────────────
 
 struct Slot<T> {
@@ -160,6 +163,49 @@ pub fn link<A, B>() -> (Endpoint<A, B>, Endpoint<B, A>) {
     };
 
     (ep1, ep2)
+}
+
+/// Create a center endpoint and exactly `peers` independent peer endpoints.
+///
+/// The returned [`Hub`] retains the center endpoint for each peer at the same
+/// index. Each pair is an ordinary [`link`]: `hub.peer(i)` writes `A` values
+/// that only `peers[i]` can read, while `peers[i]` writes `B` values that only
+/// `hub.peer(i)` can read. There is no broadcast operation or cross-peer
+/// snapshot.
+///
+/// `hub(0)` is empty. With one peer it is one ordinary bidirectional link.
+/// `Hub::peer` returning `None` means an invalid index; a valid peer whose
+/// `recv` returns `None` has an empty slot.
+///
+/// Construction creates no `A` or `B` values, so it invokes no payload
+/// callbacks. If allocation stops construction early, the vectors drop the
+/// already-created ordinary endpoints through their normal RAII cleanup.
+///
+/// ```rust
+/// use xslot::safe;
+///
+/// let (hub, peers) = safe::hub::<u64, &'static str>(2);
+/// hub.peer(1).expect("valid peer").send(7);
+/// assert_eq!(peers[1].recv(), Some(7));
+/// assert_eq!(peers[0].recv(), None);
+/// ```
+///
+/// Safe hubs inherit `Send + Sync` when both payload types are `Send`.
+///
+/// ```rust
+/// fn require_send_sync<T: Send + Sync>() {}
+/// require_send_sync::<xslot::safe::Hub<u64, u64>>();
+/// ```
+#[must_use]
+pub fn hub<A, B>(peers: usize) -> (Hub<A, B>, Vec<Endpoint<B, A>>) {
+    let mut center = Vec::with_capacity(peers);
+    let mut leaves = Vec::with_capacity(peers);
+    for _ in 0..peers {
+        let (center_endpoint, peer_endpoint) = link();
+        center.push(center_endpoint);
+        leaves.push(peer_endpoint);
+    }
+    (Hub::new(center), leaves)
 }
 
 #[cfg(test)]

@@ -2,8 +2,9 @@
 //!
 //! A family of inter-thread latest-value primitives.
 //!
-//! [`safe::link`] and [`fast::link`] are bidirectional two-slot links: each
-//! endpoint owns one slot, writes only to it, and reads the other slot by
+//! [`safe::link`] and [`fast::link`] are bidirectional two-slot links; their
+//! `hub` functions compose indexed sets of those links. Each endpoint owns one
+//! slot, writes only to it, and reads the other slot by
 //! cloning its stored object. [`rcu::broadcast`] is a one-writer, many-reader
 //! broadcast slot. Reads do not consume or replace the current object;
 //! effects, sharing, and cost of `T::clone()` are defined by `T`.
@@ -46,8 +47,8 @@
 //!
 //! | Backend | Topology | Handle mobility |
 //! |---|---|---|
-//! | `safe` | bidirectional 1:1 | `Send + Sync` with `Send` payloads; otherwise local |
-//! | `fast` | bidirectional 1:1 | `Send` but not `Sync` with `Send` payloads; otherwise local |
+//! | `safe` | bidirectional 1:1 links and indexed hubs | `Send + Sync` with `Send` payloads; otherwise local |
+//! | `fast` | bidirectional 1:1 links and indexed hubs | `Send` but not `Sync` with `Send` payloads; otherwise local |
 //! | `rcu` | one writer, many readers | `T: Send + Sync`; writer and readers are `Send` but not `Sync` |
 //!
 //! ## Usage
@@ -78,16 +79,24 @@
 //! assert_eq!(readers[0].recv(), Some(42));
 //! ```
 //!
-//! ## Current and future topologies
+//! ## Indexed hubs
 //!
-//! | Mode | Topology | Description |
-//! |------|----------|-------------|
-//! | `link` | 1:1 | Two endpoints, cross-connected (current) |
-//! | `broadcast` | one writer, many readers | `rcu::broadcast` (current) |
-//! | `hub` | 1:N | One center, N clients (orchestration) |
-//! | `mesh` | N:M | Everyone sees everyone (choreography) |
-//! | `star` | 1:N broadcast | Center writes, all read |
-//! | `ring` | N chain | Each reads from the previous |
+//! [`safe::hub`] and [`fast::hub`] compose `N` independent links into one
+//! center and `N` peers, with `2N` slots. `Hub::peer` returns `None` for an
+//! invalid index; a valid peer's `recv` returns `None` when its opposite slot
+//! is empty.
+//!
+//! ```rust
+//! use xslot::fast;
+//!
+//! let (center, peers) = fast::hub::<u64, &'static str>(2);
+//! center.peer(0).unwrap().send(4);
+//! assert_eq!(peers[0].recv(), Some(4));
+//! assert!(center.peer(2).is_none());
+//! ```
+//!
+//! `rcu::broadcast` remains the current one-writer star-shaped mechanism.
+//! Mesh, ring, and funnel APIs are future concepts.
 
 pub mod fast;
 pub mod rcu;

@@ -32,6 +32,9 @@ use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
+mod hub;
+pub use hub::Hub;
+
 // ─── Reentry guard ──────────────────────────────────────
 
 struct ReadGuard<'a> {
@@ -294,6 +297,50 @@ pub fn link<A, B>() -> (Endpoint<A, B>, Endpoint<B, A>) {
     };
 
     (ep1, ep2)
+}
+
+/// Create a center endpoint and exactly `peers` independent peer endpoints.
+///
+/// The returned [`Hub`] retains the center endpoint for each peer at the same
+/// index. Each pair is an ordinary [`link`]: `hub.peer(i)` writes `A` values
+/// that only `peers[i]` can read, while `peers[i]` writes `B` values that only
+/// `hub.peer(i)` can read. There is no broadcast operation or cross-peer
+/// snapshot.
+///
+/// `hub(0)` is empty. With one peer it is one ordinary bidirectional link.
+/// `Hub::peer` returning `None` means an invalid index; a valid peer whose
+/// `recv` returns `None` has an empty slot.
+///
+/// Construction creates no `A` or `B` values, so it invokes no payload
+/// callbacks. If allocation stops construction early, the vectors drop the
+/// already-created ordinary endpoints through their normal RAII cleanup.
+///
+/// ```rust
+/// use xslot::fast;
+///
+/// let (hub, peers) = fast::hub::<u64, &'static str>(2);
+/// hub.peer(1).expect("valid peer").send(7);
+/// assert_eq!(peers[1].recv(), Some(7));
+/// assert_eq!(peers[0].recv(), None);
+/// ```
+///
+/// Fast hubs inherit `Send` but not `Sync` when both payload types are `Send`.
+///
+/// ```compile_fail
+/// fn require_sync<T: Sync>(_: &T) {}
+/// let (hub, _) = xslot::fast::hub::<u64, u64>(1);
+/// require_sync(&hub);
+/// ```
+#[must_use]
+pub fn hub<A, B>(peers: usize) -> (Hub<A, B>, Vec<Endpoint<B, A>>) {
+    let mut center = Vec::with_capacity(peers);
+    let mut leaves = Vec::with_capacity(peers);
+    for _ in 0..peers {
+        let (center_endpoint, peer_endpoint) = link();
+        center.push(center_endpoint);
+        leaves.push(peer_endpoint);
+    }
+    (Hub::new(center), leaves)
 }
 
 #[cfg(test)]

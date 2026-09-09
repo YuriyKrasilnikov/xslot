@@ -15,8 +15,8 @@ separate from that callback work.
 
 | Backend | Topology | Handle mobility | Read model |
 |---|---|---|---|
-| `safe` | bidirectional 1:1 | With `Send` payloads, endpoints are `Send + Sync`; non-`Send` payloads remain usable locally | clones under a mutex |
-| `fast` | bidirectional 1:1 | With `Send` payloads, endpoints are `Send` but not `Sync`; non-`Send` payloads remain usable locally | triple-buffered latest value |
+| `safe` | bidirectional 1:1 links and indexed hubs | With `Send` payloads, endpoints are `Send + Sync`; non-`Send` payloads remain usable locally | clones under a mutex |
+| `fast` | bidirectional 1:1 links and indexed hubs | With `Send` payloads, endpoints are `Send` but not `Sync`; non-`Send` payloads remain usable locally | triple-buffered latest value |
 | `rcu` | one writer, many readers | `broadcast` requires `T: Send + Sync`; its writer and readers are `Send` but not `Sync` | atomic publication with per-reader hazards |
 
 In `safe`, `send` and `clear` publish their completed slot state before
@@ -135,7 +135,7 @@ if let Some(val) = a.recv() {
 
 ## API
 
-```rust
+```text
 // Create a pair
 let (a, b) = xslot::safe::link::<TSend, TRecv>();
 // or
@@ -158,34 +158,34 @@ let ready: bool = a.has_data();
 ## Current and planned topologies
 
 Current exports provide `safe::link` and `fast::link` for bidirectional 1:1
-links, plus `rcu::broadcast` for one writer and multiple readers. The named
-APIs below are future concepts; none is implemented by this section.
+links, their indexed `hub` compositions, and `rcu::broadcast` for one writer
+and multiple readers. Mesh, ring, and funnel APIs remain future concepts.
 
-Planned named APIs:
+| Mode | Function | Topology | Status |
+|------|----------|----------|--------|
+| **hub** | `safe::hub`, `fast::hub` | `N` independent bidirectional links | current |
+| **broadcast** | `rcu::broadcast` | one writer, many readers | current |
+| **mesh** | `mesh()` | N:M | future |
+| **ring** | `ring()` | chain | future |
 
-| Mode | Function | Topology | Description |
-|------|----------|----------|-------------|
-| **hub** | `hub()` | 1:N | Center + N clients (orchestration) |
-| **star** | `star()` | 1:N broadcast | Center writes, all read |
-| **mesh** | `mesh()` | N:M | Everyone sees everyone (choreography) |
-| **ring** | `ring()` | chain | Each reads from the previous |
+### hub — indexed links (current)
 
-### hub — orchestration (1:N)
+A hub contains exactly `N` ordinary links and `2N` slots. Its center keeps one
+stable endpoint per peer; it has no broadcast operation.
 
-```rust,ignore
-// Future API
-let (center, clients) = xslot::safe::hub::<Cmd, Status>(4);
+```rust
+use xslot::safe;
 
-// center sends commands to each client
-center.send_to(0, Cmd::Start);
-
-// each client reads commands and writes status
-clients[0].recv();        // reads the command
-clients[0].send(Status::Running);
-
-// center reads statuses
-center.recv_from(0);      // reads client 0's status
+let (center, peers) = safe::hub::<u64, &'static str>(2);
+center.peer(1).unwrap().send(7);
+assert_eq!(peers[1].recv(), Some(7));
+assert_eq!(peers[0].recv(), None);
+assert!(center.peer(2).is_none());
 ```
+
+`Hub::peer(index)` returns `None` for an invalid index. A valid peer whose
+opposite slot is empty returns `None` from `recv`. Membership is fixed for the
+returned handles.
 
 ### mesh — choreography (N:M)
 
