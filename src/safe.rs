@@ -2,11 +2,16 @@
 //!
 //! `Mutex<Option<T>>` — fully safe Rust.
 //!
-//! - `send()` — ~15-25ns (uncontended mutex lock/unlock)
-//! - `recv()` — ~15-25ns (clone from the other side's slot)
-//! - `clear()` — ~15-25ns (clear own slot)
-//!
-//! No unsafe. The compiler verifies Send+Sync automatically.
+//! No unsafe. When both payload types are `Send`, [`Endpoint`] is `Send + Sync`.
+//! Endpoints with non-`Send` payloads remain usable locally but cannot move to
+//! another thread.
+//! Every operation panics when its slot mutex reports poison. `T::clone()`
+//! runs under the source slot mutex during `recv`, so its panic may poison that
+//! mutex under `std::sync::Mutex`'s advisory poisoning behavior. When a later
+//! lock reports poison, xslot propagates it by panicking rather than recovering
+//! the guard. A
+//! displaced value is dropped after its writer releases the mutex, so a panic
+//! from that destructor alone does not poison the slot.
 
 use std::sync::{Arc, Mutex};
 
@@ -24,7 +29,11 @@ impl<T> Slot<T> {
     }
 
     fn put(&self, value: T) {
-        *self.data.lock().expect("slot mutex poisoned") = Some(value);
+        let displaced = {
+            let mut data = self.data.lock().expect("slot mutex poisoned");
+            data.replace(value)
+        };
+        drop(displaced);
     }
 
     fn peek(&self) -> Option<T>
@@ -35,7 +44,11 @@ impl<T> Slot<T> {
     }
 
     fn clear(&self) {
-        *self.data.lock().expect("slot mutex poisoned") = None;
+        let displaced = {
+            let mut data = self.data.lock().expect("slot mutex poisoned");
+            data.take()
+        };
+        drop(displaced);
     }
 }
 
@@ -44,19 +57,42 @@ impl<T> Slot<T> {
 /// One side of a bidirectional link.
 ///
 /// - `tx` — my slot, I write
-/// - `rx` — the other side's slot, I read (without mutation)
+/// - `rx` — the other side's slot, I clone from its stored object
 pub struct Endpoint<TSend, TRecv> {
     tx: Arc<Slot<TSend>>,
     rx: Arc<Slot<TRecv>>,
 }
 
 impl<TSend, TRecv> Endpoint<TSend, TRecv> {
-    /// Write to own slot. ~15-25ns.
+    /// Write to own slot.
+    ///
+    /// The new value is published before a displaced value is dropped. A
+    /// destructor may therefore run user code after the slot mutex is released,
+    /// and may publish a newer value before this method returns.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this slot mutex is already poisoned. A panic from the
+    /// displaced value's destructor propagates after publication, but does not
+    /// by itself poison this mutex.
     pub fn send(&self, value: TSend) {
         self.tx.put(value);
     }
 
-    /// Read the other side's slot (clone, no mutation). ~15-25ns.
+    /// Read the other side's slot by cloning its stored object.
+    ///
+    /// This does not consume or replace that object. Effects, sharing, and
+    /// cost of `TRecv::clone()` are defined by `TRecv`. Cloning runs while the
+    /// source slot mutex is held, so recursive same-slot callbacks can block or
+    /// panic according to `Mutex` semantics. Callbacks holding different slot
+    /// locks can also form a cross-thread wait cycle.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `TRecv::clone()` panics or if the source slot mutex already
+    /// reports poison. `Clone` runs under that mutex and its panic may poison
+    /// it according to `std::sync::Mutex`'s advisory behavior; whenever a lock
+    /// reports poison, xslot panics rather than recovering the guard.
     #[must_use]
     pub fn recv(&self) -> Option<TRecv>
     where
@@ -65,7 +101,17 @@ impl<TSend, TRecv> Endpoint<TSend, TRecv> {
         self.rx.peek()
     }
 
-    /// Clear own slot. ~15-25ns.
+    /// Clear own slot.
+    ///
+    /// Clearing publishes the empty state before dropping a displaced value.
+    /// That destructor runs after the slot mutex is released and may publish a
+    /// newer value before this method returns.
+    ///
+    /// # Panics
+    ///
+    /// Panics if this slot mutex is already poisoned. A panic from the
+    /// displaced value's destructor propagates after the empty state is
+    /// published, but does not by itself poison this mutex.
     pub fn clear(&self) {
         self.tx.clear();
     }
