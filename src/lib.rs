@@ -1,118 +1,53 @@
-//! # xslot — Cross-Slot
+//! # xslot
 //!
-//! A family of inter-thread latest-value primitives.
+//! Latest-value primitives for shared state between threads. Reads clone the
+//! current object without consuming it; writes replace prior state. This is not
+//! a reliable-delivery channel or a global snapshot API.
 //!
-//! [`safe::link`] and [`fast::link`] are bidirectional two-slot links; their
-//! `hub` functions compose indexed sets of those links. Each endpoint owns one
-//! slot, writes only to it, and reads the other slot by
-//! cloning its stored object. [`rcu::broadcast`] is a one-writer, many-reader
-//! broadcast slot. Reads do not consume or replace the current object;
-//! effects, sharing, and cost of `T::clone()` are defined by `T`.
-//! In `safe`, a write or clear publishes its completed slot state before it
-//! drops a displaced value. `Clone` still runs under the source slot mutex, so
-//! same-slot callbacks can block or panic and callbacks holding different slot
-//! locks can form a cross-thread wait cycle. A Clone panic may poison that
-//! source mutex under `std::sync::Mutex`'s advisory behavior; whenever a lock
-//! reports poison, xslot panics rather than recovering the guard. A displaced destructor runs after the
-//! writer releases the mutex, so its panic alone does not poison the slot.
-//! In `fast`, nested `recv` or `has_data` on the same endpoint panics before
-//! changing reader ownership; a direct `Clone` panic propagates after the read
-//! guard restores that local state. Its writers publish before dropping a
-//! displaced value, so that destructor may reenter or panic after publication.
-//! In `rcu`, an outer `recv` clears its hazard and active state on every exit,
-//! including a direct `Clone` panic. A nested read returns `None` for an empty
-//! current state, may clone only the outer protected address, and panics rather
-//! than replacing that protection for a different non-null current address;
-//! it preserves the outer hazard. Writer `send` and `clear` commit before
-//! retired-value cleanup, whose callbacks may reenter or panic.
+//! - [`safe::link`] and [`fast::link`] are bidirectional 1:1 links.
+//! - [`safe::hub`] and [`fast::hub`] compose `N` independent links into one
+//!   center plus `N` peers. A hub has `2N` slots and no broadcast operation.
+//! - [`rcu::broadcast`] is one writer with many readers.
+//! - [`rcu::mesh`] composes one broadcast per publisher. Its endpoints retain
+//!   stable construction IDs and readers for every other publisher.
 //!
-//! ## Principle for link backends
+//! `safe` handles are `Send + Sync` with `Send` payloads. `fast` and `rcu`
+//! handles are `Send` but not `Sync` with their required payload bounds. The
+//! respective modules document callback, panic, and reentry behavior; clone
+//! and drop callbacks are not bounded by the protocol operations around them.
 //!
-//! ```text
-//!   Endpoint A                    Endpoint B
-//!  ┌──────────┐                 ┌──────────┐
-//!  │ tx: SlotA │ ──── read ──── │ rx: SlotA │
-//!  │ rx: SlotB │ ──── read ──── │ tx: SlotB │
-//!  └──────────┘                 └──────────┘
-//!       │                             │
-//!    writes A                     writes B
-//!    reads  B                     reads  A
-//! ```
-//!
-//! ## Modes
-//!
-//! - **`safe`** — `Mutex<Option<T>>`, fully safe Rust baseline
-//! - **`fast`** — lock-free triple buffer for 1:1 links
-//! - **`rcu`** — SPMC broadcast with atomic publication and hazard pointers
-//!
-//! | Backend | Topology | Handle mobility |
-//! |---|---|---|
-//! | `safe` | bidirectional 1:1 links and indexed hubs | `Send + Sync` with `Send` payloads; otherwise local |
-//! | `fast` | bidirectional 1:1 links and indexed hubs | `Send` but not `Sync` with `Send` payloads; otherwise local |
-//! | `rcu` | broadcast and peer-addressed mesh | `T: Send + Sync`; handles are `Send` but not `Sync` |
-//!
-//! ## Usage
-//!
-//! ```rust
-//! use xslot::safe;
-//!
-//! let (a, b) = safe::link::<String, u64>();
-//!
-//! std::thread::spawn(move || {
-//!     b.send(42u64);
-//!     if let Some(msg) = b.recv() {
-//!         println!("B received: {msg}");
-//!     }
-//! });
-//!
-//! a.send("hello".into());
-//! if let Some(val) = a.recv() {
-//!     println!("A received: {val}");
-//! }
-//! ```
-//!
-//! ```rust
-//! use xslot::rcu;
-//!
-//! let (writer, readers) = rcu::broadcast::<u64>(1);
-//! writer.send(42);
-//! assert_eq!(readers[0].recv(), Some(42));
-//! ```
-//!
-//! ## Indexed hubs
-//!
-//! [`safe::hub`] and [`fast::hub`] compose `N` independent links into one
-//! center and `N` peers, with `2N` slots. `Hub::peer` returns `None` for an
-//! invalid index; a valid peer's `recv` returns `None` when its opposite slot
-//! is empty.
+//! ## Links and hubs
 //!
 //! ```rust
 //! use xslot::fast;
 //!
-//! let (center, peers) = fast::hub::<u64, &'static str>(2);
-//! center.peer(0).unwrap().send(4);
+//! let (hub, peers) = fast::hub::<u64, &'static str>(2);
+//! hub.peer(0).unwrap().send(4);
 //! assert_eq!(peers[0].recv(), Some(4));
-//! assert!(center.peer(2).is_none());
+//! assert_eq!(peers[1].recv(), None);
+//! assert!(hub.peer(2).is_none());
 //! ```
 //!
-//! `rcu::broadcast` remains the current one-writer star-shaped mechanism.
+//! A missing hub peer is an invalid index. A present peer returning `None`
+//! from `recv` has an empty slot. Hub membership is fixed for the returned
+//! handles.
 //!
-//! ## Mesh
-//!
-//! [`rcu::mesh`] returns endpoints with stable construction IDs. Each endpoint
-//! owns its writer and reader handles; [`rcu::MeshEndpoint::reader`] borrows a
-//! retained reader for another ID and returns `None` for self or an invalid ID.
+//! ## Broadcast and mesh
 //!
 //! ```rust
 //! use xslot::rcu;
 //!
-//! let endpoints = rcu::mesh::<u64>(2);
-//! endpoints[0].writer().send(7);
-//! assert_eq!(endpoints[1].reader(0).unwrap().recv(), Some(7));
+//! let endpoints = rcu::mesh::<Option<u64>>(2);
+//! endpoints[0].writer().send(Some(12));
+//! assert_eq!(endpoints[1].reader(0).unwrap().recv(), Some(Some(12)));
 //! assert!(endpoints[1].reader(1).is_none());
 //! ```
 //!
-//! Ring and funnel APIs are future concepts.
+//! A mesh has `N` independent broadcasts and `N * (N - 1)` readers. It has no
+//! self-reader, dynamic membership, disconnect signal, reliable delivery, or
+//! all-peer atomic snapshot. `rcu::broadcast` already supplies the one-writer
+//! star-shaped mechanism. SAFE broadcast is not implemented; ring and funnel
+//! APIs require future one-way-role work and are not exported here.
 
 pub mod fast;
 pub mod rcu;
