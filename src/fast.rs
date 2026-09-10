@@ -312,8 +312,9 @@ pub fn link<A, B>() -> (Endpoint<A, B>, Endpoint<B, A>) {
 /// `recv` returns `None` has an empty slot.
 ///
 /// Construction creates no `A` or `B` values, so it invokes no payload
-/// callbacks. If allocation stops construction early, the vectors drop the
-/// already-created ordinary endpoints through their normal RAII cleanup.
+/// callbacks. Already-created endpoints remain RAII-owned if construction
+/// unwinds. No destructor execution is promised when an allocation failure
+/// or panic aborts the process.
 ///
 /// ```rust
 /// use xslot::fast;
